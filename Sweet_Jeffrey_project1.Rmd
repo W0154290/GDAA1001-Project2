@@ -1,0 +1,211 @@
+---
+title: "Nova Scotia Lake Chemistry ETL Pipeline Project"
+output: html_notebook
+---
+
+## Project Background and Analysis Question
+
+For this project, I am using the Nova Scotia Lake Chemistry dataset as I have a strong interest in environmental science. My background includes a degree in Geology from Acadia University and volunteer work with the Clean Annapolis River Project, where I developed a strong passion for understanding and protecting the environment. This passion motivated me to choose a water-quality project, allowing me to connect my background and environmental interest with data analysis skills.
+
+The Nova Scotia Lake Chemistry dataset will be imported and prepared by the Sweet_Jeffrey_project1.Rmd to investigate how surface water pH and water chemistry measurements vary between counties and between lakes near the beginning of a drainage system and those farther downstream. The county names provide a geographic reference for comparing water quality results across Nova Scotia. By organizing and cleaning the data, I created a data set to explore patterns in freshwater conditions.
+
+## Setup
+
+I placed the setup at the beginning to establish that the required packages are installed before any data is requested or modified. The installation checks ensure the packages are installed; if something is missing, the code installs it. The code checks whether the required packages are installed. If any packages are missing, the code will install and load them for the session.
+
+The three packages used are tidyverse, jsonlite, and httr2. These packages provide tools for requesting data from an API, reading JSON responses, and inspecting, cleaning, and transforming data. 
+
+The tidyverse package provides the functions for standardizing text, converting data types, selecting columns and filtering records. The jsonlite package converts the JSON response into a structure R can process. Finally, the httr2 package builds and sends the requests used to retrieve the lake chemistry records from the public data API.
+
+The following setup chunk has been adapted from etl_extract_revised.Rmd - Section Before We Start: Setting Up Packages for the R session regarding the lake chemistry ETL workflow.
+
+```{r}
+## Lists the package names inside a value called pkgs.
+pkgs <- c("tidyverse", "jsonlite", "httr2")
+
+## Compares the required project packages against those already installed. If packages are not installed, then it will install them with the conditional statement.
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0)
+  install.packages(missing_pkgs)
+
+##Loads packages for the Project.
+library(tidyverse) ## Loads tidyverse. Tools for inspecting, cleaning, and transforming data.
+library(jsonlite)  ## Loads jsonlite. Tools for converting JSON responses.
+library(httr2)     ## Loads httr2. Tools for building and sending requests to the data API.
+```
+
+## Data Source and Spatial Reference
+
+For this project, I used lake chemistry records collected from the Nova Scotia Open Data Portal. The Nova Scotia Lake Chemistry Data is available at: https://data.novascotia.ca/Environment-and-Energy/Nova-Scotia-Lake-Chemistry-Data/vn55-yjyi/about_data. I selected the Nova Scotia Lake Chemistry dataset because I wanted a project related to water quality, and it provided water quality measurements, sampling data, lake names, and county information. The data is open to the public, and my R notebook downloads it through the JSON API each time the code runs, so it does not rely on a CSV file to store the data. 
+
+The spatial reference used for my project is the COUNTY field, which identifies the county associated with each sampling record. Although the source code includes northing and easting coordinates, I excluded them because my analysis compares water quality across counties. The code trims whitespace, standardizes capitalization, and removes a trailing suffix when present. The clean set of data could be linked to a Nova Scotia County boundary layer for mapping via the county-name field. My workflow does not perform any modifications or joins, or set a coordinate system; thus, the final cleaned dataset contains no geometry and no coordinate reference system. My notebook does not perform any joins or spatial data manipulation.
+
+## Data Loading
+
+Nova Scotia Lake Chemistry Data is retrieved from a public JSON API, so the notebook can run without manually downloading the CSV file. The code stores the API address and builds a request for 10,000 records. The code converts the response from Nova Scotia's server from JSON and stores it as a tibble. To check whether the extraction processed correctly, the code sends a second request for the total number of available records. An error code is displayed if it checks whether lakes_raw_data rows match the total number of records available. Finally, the code confirms if the dataset meets the assignment minimum requirement of 200 rows.
+
+Code sections from etl_extract_revised.Rmd - Section 6, Example 2: “Nova Scotia Open Data (building the request yourself)" and the record-counting safeguard in get_bear_data.R have been used below for the data loading section. The modified code retrieves Nova Scotia Lake Chemistry data, converts the JSON response into a tibble, and verifies the number of downloaded records.
+
+```{r}
+## Stores the Nova Scotia lake chemistry data set in the lakes_data_url variable.
+lakes_data_url <- "https://data.novascotia.ca/resource/vn55-yjyi.json"
+
+## Generates an API request with a limit of 10 000 records.
+lakes_data_request <- request(lakes_data_url) %>%
+  req_url_query(`$limit` = 10000)
+
+## Sends the API request and then saves the server's response in the lakes_data_response variable.
+lakes_data_response <- req_perform(lakes_data_request)
+
+## Converts the JSON data from the API response into a tibble and stores it in lake_raw_data.
+lakes_raw_data <- lakes_data_response %>%
+  resp_body_string() %>%
+  fromJSON() %>%
+  as_tibble()
+  
+## Counts the records so the total can be compared with the total records that had been downloaded.  
+lakes_total_data <- request (lakes_data_url) %>%
+  req_url_query(`$select` = "count(*) AS total") %>%
+  req_perform() %>%
+  resp_body_string() %>%
+  fromJSON() %>%
+  pull(total) %>%
+  as.numeric()
+
+## Checks that all the files were downloaded and displays an error message if the download records are different from the source total.
+if (nrow(lakes_raw_data) != lakes_total_data) {
+  stop("Expected ",
+       lakes_total_data,
+       " rows but received ",
+       nrow(lakes_raw_data),
+       ".")
+}
+
+## Displays the number of records and checks whether the data set meets the project's minimum requirement of 200 rows. Returns TRUE if it does, and FALSE if it does not.
+nrow(lakes_raw_data)
+nrow(lakes_raw_data) >= 200
+
+```
+
+## Data Inspection and Selection
+
+I begin by using glimpse() to inspect lakes_raw_data and review column names, data types, and example values. The code uses count(headwater) to check how often the headwater label appears, helping me identify categories to standardize during the cleaning phase. The select() code keeps the 10 columns relevant to my analysis question, with the first three being county (geographic reference), while site_code and assessment_date provide the sampling date and location. I selected pH, surface temperature, oxygen, and conductivity for water-quality comparisons; I use sample depth to select surface samples later, and headwater identifies the lake category.
+
+Five columns are renamed to include measurement units and improve their names, making them clearer to the user who is using the data. The selected columns are stored in lake_data_selected, and columns that are not required will not be saved in this table. The following transformation chunk has been modified from etl_transform_1.Rmd - Section 2: Reviewing the raw data, and Section 3: Choosing columns and rows using the select-columns, count-raw, and glimpse-raw examples. The modified code will inspect the lake chemistry dataset structure, count the headwaters categories, and select the columns needed for the analysis.
+
+```{r}
+## Selects the raw data for lake chemistry and checks how often each headwater label appears.
+glimpse(lakes_raw_data)
+lakes_raw_data %>% count(headwater)
+
+## The following creates a new table that contains the 10 columns needed for my analysis. The following five columns are renamed to include units and dates: assessment, sample_depth, surface_temp, oxygen, and conductivity.
+lakes_data_selected <- lakes_raw_data %>%
+  select(
+    county,
+    site_code,
+    lake_name,
+    assessment_date = assessment,
+    sample_depth_m = sample_depth,
+    headwater,
+    ph,
+    surface_temp_c = surface_temp,
+    oxygen_mg_l = oxygen,
+    conductivity_us_cm = conductivity
+  )
+```
+
+## Data Cleaning and Types
+
+Lakes_data_cleaned is created from the lakes data selected to standardize the values and prepare the columns for the first round of analysis and filtering. 1. str_trim() is used to remove leading and trailing whitespace. 2. Blank strings and missing values are replaced with "N/A", "ERROR: #N/A", and "-999" NA so the data can be consistent. 3. County names are standardized to title case, and the trailing " County " suffix is removed when required. 4. Lake names and headwater labels are converted to uppercase, and case_when() is used to convert "N" and "NO" into "No" and "Y" and "YES" into "Yes" responses. 6. I converted headwater to a factor, assessment_date to a date and the five measurement columns to numeric values.
+
+The data cleaning chunk has been modified from tl_transform_2.Rmd - Section 3: Working with strings, using the clean-county-names examples and stringr-basics, along with etl_transform_1.Rmd - Section 4: Fixing data types and Section 5: Creating and recoding variables, using the case-when and fix-types examples. For factor conversions, the code has been modified from r_basics.Rmd - Section 10: Working with Categorical Vectors (Factors). The modified code standardizes text values, recodes headwater categories, converts the selected columns to the appropriate data types, and identifies missing values.
+  
+```{r}
+
+## Creates lakes_data_cleaned from lakes_data_selected by removing whitespace from every selected column and saving the results.
+lakes_data_cleaned <- lakes_data_selected %>%
+  mutate(across(everything(), str_trim))
+
+## Updates lakes_data_cleaned by checking each column for missing values and then converting them into NA values.
+lakes_data_cleaned <- lakes_data_cleaned %>%
+  mutate(across(everything(), ~ if_else(
+    .x %in% c("", "N/A", "ERROR: #N/A", "-999"), NA, .x
+  )))
+
+## Updates lakes_data_cleaned by formatting county names to be consistent and converting lake names and headwater labels to capital letters.
+lakes_data_cleaned <- lakes_data_cleaned %>%
+  mutate(
+    county = str_remove(str_to_title(county), " County$"),
+    lake_name = str_to_upper(lake_name),
+    headwater = str_to_upper(headwater)
+  )
+
+## Updates lakes_data_cleaned by replacing unmatched values with NA and combining different forms of yes and no into consistent "Yes" and "No" categories.
+lakes_data_cleaned <- lakes_data_cleaned %>%
+  mutate(headwater = case_when(
+    headwater %in% c("Y", "YES") ~ "Yes",
+    headwater %in% c("N", "NO") ~ "No",
+    .default = NA
+  ))
+
+## Updates lakes_data_cleaned by cleaning by converting headwater to a categorical factor from a text column.
+lakes_data_cleaned <- lakes_data_cleaned %>%
+  mutate(headwater = factor(headwater))
+
+## Finally, lakes_date_cleaned is updated by applying as_update to as.numeric() and assessment_date to pH, sample depth, conductivity, oxygen, and surface temperature. 
+lakes_data_cleaned <- lakes_data_cleaned %>%
+  mutate(assessment_date = as_date(assessment_date), across(
+    c(
+      sample_depth_m,
+      ph,
+      surface_temp_c,
+      oxygen_mg_l,
+      conductivity_us_cm
+    ),
+    as.numeric
+  ))
+```
+
+## Filtering and Validation
+
+First, we count missing values in each column of lakes_data_cleaned. The summarise() and across() functions calculate these totals, while pivot_longer() displays them in a new table, allowing the user to review missing information. lakes_data_filtered has been created by removing all records containing an NA in the selected column. I did not attempt to replace missing measurements with estimated values, as I wanted observations to be based on recorded chemistry measurements and known sampling information to ensure sample integrity, given the impact the data could have on human, animal, and ecological health.
+
+I retained only surface samples, as I wanted to focus the analysis on surface-water conditions. The remaining filters constrain pH values between 0 and 14 while excluding negative surface temperatures, oxygen, and conductivity values. Finally, I counted the retained samples in each county and calculated the total number of records removed, while using glimpse() to inspect the file table. The completed dataset is stored within lakes_data_filtered, with one variable per column and one sampling record per row.
+
+The filtering and validation section code has been created from etl_transform_2.Rmd - Section 2: Missing values, using the na-count-kills and na-drop-county examples, and etl_transform_1.Rmd - Section 2: Reviewing the raw data and Section 3: Choosing columns and rows, using the count-raw, glimpse-raw, and filter-rows examples. For the column fixtures, I used eda_1_descriptive.Rmd - Section 2: Taking stock, using the no-data-das example. The modified code will count missing values, then filter the data to retain complete surface samples within the measured criteria. Finally, the code will report the number of records excluded, display the final data structure, and count the remaining samples for each county.
+
+```{r}
+## Display column names and count the missing values for each column.
+lakes_data_cleaned %>%
+  summarise(across(everything(), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing")
+
+## Creates lake_data_filtered by removing all rows that contain NA and keeping the remaining values.
+lakes_data_filtered <- lakes_data_cleaned %>%
+  filter(if_all(everything(), ~ !is.na(.x)))
+
+## Updates the lakes_data_filtered by only keeping samples collected at a depth of zero meters.
+lakes_data_filtered <- lakes_data_filtered %>%
+  filter(sample_depth_m == 0)
+
+## Updates the lakes_data_filtered by retaining only records that meet the selected temperature, oxygen, pH, and conductivity limits.
+lakes_data_filtered <- lakes_data_filtered %>%
+  filter(ph >= 0,
+         ph <= 14,
+         surface_temp_c >= 0,
+         oxygen_mg_l >= 0,
+         conductivity_us_cm >= 0)
+
+## Displays the number of records removed, counts retained samples by county, and shows the structure of lakes_data_filtered.
+nrow(lakes_raw_data) - nrow(lakes_data_filtered)
+lakes_data_filtered %>% count(county)
+glimpse(lakes_data_filtered)
+```
+
+Use of Generative AI
+
+For the following project, I used ChatGPT and Grammarly AI. I used ChatGPT to plan my work by generating a step-by-step checklist and estimated completion times. I found the generated checklist valuable, as I have ADHD, and breaking the project into smaller steps with estimated completion times helps me manage a large workload while staying mindful of time. I also used ChatGPT during the brainstorming session by uploading the Nova Scotia water quality CSV and asking for feedback on five project ideas for the ETL assignment.
+
+Throughout the project, I consulted with ChatGPT and asked for help with R package conflicts, function masking, and error messages. Furthermore, to understand sections of the project, I asked ChatGPT to explain concepts and recommend relevant material from R for Data Science and Posit cheat sheets, for example, on tidyverse and tidy data. ChatGPT also helped me troubleshoot errors, for example, solving inconsistent object names, input supplied to request (), and a missing pipe operator.
+
+I used Grammarly AI to check for spelling and grammar issues. The process involved copying text from my RMD code and pasting it into Grammarly AI Chat. The software then recommended spelling and grammar corrections, and I manually applied them in my code if I agreed with the suggestion.
